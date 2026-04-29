@@ -1,40 +1,42 @@
-# Gibberish Language Transformer — Implementation Plan
+# heb-jib — Desktop System Tray App (Revised Plan)
 
 ## What We're Building
 
-A web app that fixes text typed in the wrong keyboard layout. The primary use case: you typed with Hebrew keyboard active while thinking you were typing English (or vice versa), producing garbled gibberish. Paste it in, press convert, get the intended text back.
+A desktop background app that:
+- Lives in the **system tray** (hidden icons area)
+- Listens for a **global hotkey** (default: F10, fully customizable)
+- On hotkey press: reads selected text via clipboard → transforms Hebrew↔English → pastes result back
+- Has a small **Settings window** (opened from tray) to change the hotkey
+- Works in ANY application (browser, editor, chat, etc.)
 
-**Reference tools:** LangOver (Windows desktop), TextSwitcher (GitHub).  
-**Our version:** Browser-based, no install, focused on Hebrew ↔ English QWERTY.
+Reference: LangOver for Windows.
 
 ---
 
 ## Tech Stack
 
-- **Next.js 14** (App Router) + **TypeScript**
-- **Tailwind CSS** for styling
-- **No backend** — pure client-side logic; the mapping tables are static
+**Electron + TypeScript + Tailwind CSS**
+
+- `electron` — app shell, system tray, global shortcuts, clipboard, window management
+- `electron-store` — persist user settings (hotkey preference, direction mode)
+- `@nut-tree-fork/nut-js` — simulate Ctrl+C / Ctrl+V keystrokes to grab & paste selection
+- `vite` + `electron-vite` — fast build tooling
+- React (for the Settings window UI only)
 
 ---
 
-## Core Algorithm
+## How the Hotkey Flow Works
 
-Each keyboard layout maps physical keys to characters. A Hebrew keyboard maps:
-
-| Physical key | English (QWERTY) | Hebrew |
-|---|---|---|
-| a | a | ש |
-| b | b | נ |
-| c | c | ב |
-| ... | ... | ... |
-
-**Scenario 1 — Hebrew→English ("I typed in Hebrew, meant English"):**  
-Take each Hebrew character → look up its physical key position → output the English character for that key.
-
-**Scenario 2 — English→Hebrew ("I typed in English, meant Hebrew"):**  
-Take each English character → look up its physical key position → output the Hebrew character for that key.
-
-Auto-detect direction: if the input text is predominantly Hebrew Unicode range (U+0590–U+05FF), assume Hebrew→English; otherwise English→Hebrew.
+1. User selects text in any app
+2. User presses F10 (or custom hotkey)
+3. heb-jib:
+   a. Saves current clipboard content
+   b. Simulates Ctrl+C to copy selection into clipboard
+   c. Reads clipboard text
+   d. Runs transform (auto-detect direction, or user-locked direction)
+   e. Writes transformed text back to clipboard
+   f. Simulates Ctrl+V to paste transformed text in place of selection
+   g. Restores original clipboard content (after short delay)
 
 ---
 
@@ -42,72 +44,83 @@ Auto-detect direction: if the input text is predominantly Hebrew Unicode range (
 
 ```
 heb-jib/
+├── electron/
+│   ├── main.ts             # App entry: tray, globalShortcut, IPC, window management
+│   ├── hotkey.ts           # Register/unregister global hotkeys
+│   ├── clipboard-swap.ts   # copy-selection → transform → paste-back logic
+│   └── preload.ts          # Secure IPC bridge for renderer
 ├── src/
-│   ├── app/
-│   │   ├── layout.tsx          # Root layout, metadata
-│   │   ├── page.tsx            # Main page
-│   │   └── globals.css         # Tailwind base
+│   ├── settings/
+│   │   ├── App.tsx          # Settings window UI
+│   │   └── main.tsx         # Settings renderer entry
 │   ├── lib/
-│   │   ├── mappings.ts         # Hebrew↔English keyboard mapping tables
-│   │   └── transformer.ts      # Core transform logic (both directions + auto-detect)
-│   └── components/
-│       ├── TransformerCard.tsx  # Main UI: input + output + controls
-│       └── CopyButton.tsx       # Reusable copy-to-clipboard button
+│   │   ├── mappings.ts      # HEB_TO_ENG / ENG_TO_HEB keyboard layout tables
+│   │   └── transformer.ts   # Transform logic + auto-detect direction
+│   └── globals.css
+├── assets/
+│   ├── tray-icon.png        # 16x16 / 22x22 tray icon
+│   └── tray-icon-active.png # Brief flash on conversion
+├── electron-vite.config.ts
 ├── package.json
-├── tailwind.config.ts
-├── tsconfig.json
-└── next.config.ts
+└── tsconfig.json
 ```
 
 ---
 
 ## Implementation Steps
 
-### 1. Scaffold the project
+### 1. Scaffold with electron-vite
 ```
-npx create-next-app@latest . --typescript --tailwind --app --src-dir --no-git --import-alias "@/*"
+npx create-electron-app@latest . --template=vite-ts
 ```
+Or use `electron-vite` directly.
 
 ### 2. `src/lib/mappings.ts`
-Define the full standard Israeli Hebrew keyboard layout as two lookup maps:
-- `HEB_TO_ENG`: `{ 'ש': 'a', 'נ': 'b', ... }`
-- `ENG_TO_HEB`: `{ 'a': 'ש', 'b': 'נ', ... }`
-
-Also include: digit row, punctuation (`.`, `,`, `;`, `'`, `/`), and shift-layer symbols where the mapping differs.
+Full standard Israeli Hebrew ↔ English QWERTY mapping tables (same as before), shared between main and renderer processes.
 
 ### 3. `src/lib/transformer.ts`
-- `transformHebrewToEnglish(text: string): string` — maps each char through `HEB_TO_ENG`, passes through unmapped chars unchanged
-- `transformEnglishToHebrew(text: string): string` — maps each char through `ENG_TO_HEB`
-- `autoTransform(text: string): { result: string; direction: 'heb→eng' | 'eng→heb' }` — detects dominant script, picks the right transform
+- `transformHebrewToEnglish(text)`
+- `transformEnglishToHebrew(text)`
+- `autoTransform(text)` — detects dominant script, returns `{ result, direction }`
 
-### 4. `src/components/TransformerCard.tsx`
-UI layout:
-- **Top textarea** — "Gibberish input" with placeholder text, auto-resize
-- **Control bar** — auto-detect badge + two manual direction buttons (`Hebrew → English`, `English → Hebrew`) + "Swap" button
-- **Bottom output area** — read-only result, shows detected direction label, `Copy` button
-- Live transform on every keystroke (debounced ~150ms)
+### 4. `electron/clipboard-swap.ts`
+- Save clipboard → Ctrl+C → read → transform → write → Ctrl+V → restore
+- Short 80ms delay between steps to let OS clipboard settle
+- Uses `@nut-tree-fork/nut-js` for key simulation, Electron `clipboard` API for read/write
 
-### 5. `src/app/page.tsx` + `layout.tsx`
-- Centered single-page layout, dark/light mode via Tailwind
-- Page title: "heb-jib — Fix your gibberish"
-- Brief one-line description below the header
+### 5. `electron/hotkey.ts`
+- `registerHotkey(accelerator, callback)` — wraps `globalShortcut.register`
+- `unregisterAll()` — clean up on settings change
+- Validates that the key combo is not already taken
 
-### 6. `src/components/CopyButton.tsx`
-Small button with clipboard icon, "Copied!" flash state after click.
+### 6. `electron/main.ts`
+- Create `Tray` with icon
+- Tray right-click context menu: **Settings**, **Quit**
+- Tray left-click (or double-click): open Settings window
+- On app ready: load saved hotkey from `electron-store`, register it
+- IPC handlers: `update-hotkey`, `get-settings`
+- `BrowserWindow` for Settings (hidden by default, shown on demand, `skipTaskbar: true`)
+
+### 7. `src/settings/App.tsx` — Settings Window
+- Current hotkey display + capture-new-hotkey button ("Press any key combo...")
+- Direction mode toggle: **Auto-detect** | **Always Hebrew→English** | **Always English→Hebrew**
+- "Start at login" checkbox (uses `app.setLoginItemSettings`)
+- Save button → IPC → main re-registers hotkey
 
 ---
 
 ## Key Design Decisions
 
-- **No server needed** — mappings are hardcoded, transform is O(n) string walk, instant in-browser
-- **Live conversion** — output updates as you type, no button required (but manual direction buttons override auto-detect)
-- **Unmapped characters pass through** — spaces, numbers (where no mapping exists), emoji are left as-is
-- **Shift layer** — include uppercase English ↔ shifted Hebrew characters (e.g. `A` ↔ `ש` uppercase isn't a thing in Hebrew, so uppercase English maps to the same Hebrew char)
+- **No persistent window** — app is headless; Settings window is shown only on demand
+- **Clipboard restore** — original clipboard content is restored ~500ms after paste so the user's clipboard isn't trashed
+- **Auto-detect is default** — majority Hebrew Unicode in selection → Hebrew→English; else English→Hebrew
+- **Electron** chosen for cross-platform (Windows + Linux + Mac) with one codebase
+- **No internet required** — fully offline
 
 ---
 
 ## Out of Scope (v1)
 
-- Other language pairs (Russian, Arabic) — architecture supports adding them later via new mapping files
-- Desktop hotkey / clipboard integration — browser security doesn't allow global hotkeys
-- Backend / history persistence
+- Reverse text direction (LangOver's F6)
+- Multiple language pairs (Russian, Arabic) — architecture supports it via new mapping files
+- Clipboard history panel
